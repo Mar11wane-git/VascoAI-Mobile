@@ -1,7 +1,7 @@
 # VascoAI Mobile — Feature mapping
 
 How each web feature behaves in the **installed PWA**, under
-[MOBILE_ARCHITECTURE.md](MOBILE_ARCHITECTURE.md) (revision 3.1).
+[MOBILE_ARCHITECTURE.md](MOBILE_ARCHITECTURE.md) (revision 3.2).
 
 - Every row is tested on the **iPhone 13** and on **Android**, installed and in the normal mobile
   browser.

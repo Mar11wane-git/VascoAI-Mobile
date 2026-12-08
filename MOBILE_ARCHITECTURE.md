@@ -1,8 +1,17 @@
 # VascoAI Mobile — Architecture (design)
 
-Status: **revision 3.1, waiting for approval. No application code is written before approval.**
+Status: **revision 3.2, waiting for approval. No application code is written before approval.**
 Date: 2026-12-08
 Companion docs: [MOBILE_FEATURE_MAPPING.md](MOBILE_FEATURE_MAPPING.md) · [MOBILE_IMPLEMENTATION_ROADMAP.md](MOBILE_IMPLEMENTATION_ROADMAP.md)
+
+**Changes since revision 3.1** (reviewer's points):
+- `oauth_handoffs` is created by **Migration 6** in `backend/migrations.py`, not by editing
+  `SCHEMA` / `PG_SCHEMA`. Those are Migration 1, which never runs again on an existing database (§6.3).
+  Migration tests are added (§10).
+- The beta invite code and secret:
+  - minimum strength is enforced and both are redacted from logs;
+  - the code and the install token travel in the URL fragment and a POST body, never a query string;
+  - the endpoint that receives them is rate-limited (§5.1).
 
 **Changes since revision 3** (reviewer's points):
 - `viewport-fit=cover` never reaches non-testers. The fallback is server-side and behind the flag (§5.2).
@@ -143,22 +152,43 @@ The PWA is **enabled for a request** when:
 - Checked with `hmac.compare_digest` and against the expiry.
 - **Rotating `PWA_BETA_SECRET` revokes every tester cookie and every install token at once.**
 
+**The invite code and the secret: strength, logging, rate limit**
+- **Generation.** Both are generated with `python -c "import secrets; print(secrets.token_urlsafe(32))"`,
+  which gives 43 characters.
+- **Minimum strength.** At startup the server **treats `PWA_ROLLOUT=testers` as `off`** if
+  `PWA_BETA_CODE` is shorter than 32 characters or `PWA_BETA_SECRET` shorter than 43. It logs a warning
+  that names the variable, **never its value**.
+- **Redaction.** Both names are added to `security.SECRET_ENV_KEYS`, so `security.redact()` masks
+  their values in logs, in errors shown to users, and in `error_events`.
+- **They never travel in a URL query.** Vercel's request logs record paths with their query strings,
+  and so would any proxy. The code and the install token therefore travel in the URL **fragment**
+  (`#…`), which browsers never send to the server. Then they are posted in a request **body**.
+  - The client's error reports send `location.pathname` only (`errorReporting.js`), so a fragment
+    cannot leak there either.
+- **Rate limit.** The single endpoint that receives them, `POST /api/pwa/beta`, is limited with the
+  existing `ip_rate_limit("pwa-beta", 10, 600)`: 10 attempts per IP per 10 minutes. Failures return the
+  same generic 400 every time.
+
 **How testers opt in**
-- Opening `/?pwa-beta=<PWA_BETA_CODE>` sets the cookie. The code is compared in constant time; a wrong
-  code does nothing.
-- `/?pwa-beta=off` clears the cookie.
-- The page strips the parameter from the address bar at once with `history.replaceState`.
+- The invite link is `https://vasco-omega.vercel.app/#pwa-beta=<PWA_BETA_CODE>`.
+- A tiny bootstrap at the top of `main.jsx` runs **whatever the flag says**, before error reporting
+  starts. If the fragment holds `pwa-beta` or `pwa-install`, it:
+  1. removes the fragment with `history.replaceState`;
+  2. posts `{code}` or `{install}` to `POST /api/pwa/beta`;
+  3. reloads the page if the server accepted it.
+- The server compares the code in constant time and sets the signed cookie.
+- `#pwa-beta=off` posts `{off: true}`, which clears the cookie.
 - **Rotating `PWA_BETA_CODE`** stops new opt-ins without touching existing testers.
 
 **iOS cookie gap → install token, not the invite code.** An app added to the iOS home screen may not
 share Safari's cookies, so the installed app needs its own way in.
 - `/manifest.webmanifest` is only served to a request that already has a valid tester cookie.
-- It builds `start_url` with a fresh **install token**:
-  `/?source=pwa&pwa-install=<exp>.<nonce>.<HMAC(PWA_BETA_SECRET, "install|"+exp+"|"+nonce)>`.
+- It builds `start_url` with a fresh **install token in the fragment**:
+  `/?source=pwa#pwa-install=<exp>.<nonce>.<HMAC(PWA_BETA_SECRET, "install|"+exp+"|"+nonce)>`.
 - The token lives **24 hours**, which covers installing the app and opening it the first time.
-- The first launch of the installed app presents it. The server checks the signature and the expiry,
-  then sets the tester cookie **in the installed app's own store**.
-- The page strips the parameter with `history.replaceState`.
+- On the first launch of the installed app, the bootstrap posts the token to `/api/pwa/beta`. The
+  server checks the signature and the expiry, then sets the tester cookie **in the installed app's own
+  store**.
 - Later launches carry the same, now-expired token. It is simply ignored, because the cookie is
   already there.
 - **The invite code never appears in the manifest.**
@@ -245,38 +275,64 @@ share cookies with the app, so sign-in would succeed there while the app stays s
 (`auth.py`) overwrites that row with `{"status": "completed"}`, which would erase the challenge, and
 `OAuthStateStore` has no atomic consume.
 
-`backend/db.py` keeps two schema lists: `SCHEMA` for MySQL and `PG_SCHEMA` for PostgreSQL. The table
-is added to **both**, with the types each database uses, following `oauth_states`.
+**Created by a new versioned migration, Migration 6. It is not added to `SCHEMA` / `PG_SCHEMA`.**
 
-`SCHEMA` (MySQL 8):
-```sql
-CREATE TABLE IF NOT EXISTS oauth_handoffs (
-    state       VARCHAR(120) NOT NULL PRIMARY KEY,   -- 32 random bytes, base64url
-    challenge   CHAR(43)     NOT NULL,               -- BASE64URL(SHA256(verifier)), no padding
-    provider    VARCHAR(16)  NOT NULL,               -- 'google' | 'github'
-    user_id     VARCHAR(32)  NULL,                   -- set by the callback on success
-    error       VARCHAR(300) NULL,                   -- set by the callback on failure (redacted)
-    claim_id    CHAR(32)     NULL,                   -- set once, by the single winning redeem
-    created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    expires_at  DATETIME     NOT NULL,
-    INDEX idx_handoff_expires (expires_at)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+The project uses versioned migrations (`backend/migrations.py`). Each one runs once per database and
+is recorded in `schema_migrations`.
+- Migration 1 (`_baseline`) runs `db.SCHEMA` / `db.PG_SCHEMA`, the schema as it stood before
+  migrations.
+- Migrations 2 to 5 came after it.
+- On an existing database Migration 1 never runs again, so a table added to `SCHEMA` would never be
+  created there.
+- `migrations.py` also says never to edit a migration once it has been applied. Changing `SCHEMA`
+  changes what Migration 1 does.
+
+The project already added tables this way: `videos` (4) and `error_events` (5). `oauth_handoffs`
+follows the same pattern, appended to `MIGRATIONS`:
+
+```python
+Migration(
+    6, "PWA OAuth hand-offs",
+    mysql=["""CREATE TABLE IF NOT EXISTS oauth_handoffs (
+        state       VARCHAR(120) NOT NULL PRIMARY KEY,   -- 32 random bytes, base64url
+        challenge   CHAR(43)     NOT NULL,               -- BASE64URL(SHA256(verifier)), no padding
+        provider    VARCHAR(16)  NOT NULL,               -- 'google' | 'github'
+        user_id     VARCHAR(32)  NULL,                   -- set by the callback on success
+        error       VARCHAR(300) NULL,                   -- set by the callback on failure (redacted)
+        claim_id    CHAR(32)     NULL,                   -- set once, by the single winning redeem
+        created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        expires_at  DATETIME     NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"""],
+    pg=["""CREATE TABLE IF NOT EXISTS oauth_handoffs (
+        state       VARCHAR(120) NOT NULL PRIMARY KEY,
+        challenge   CHAR(43)     NOT NULL,
+        provider    VARCHAR(16)  NOT NULL,
+        user_id     VARCHAR(32)  NULL,
+        error       VARCHAR(300) NULL,
+        claim_id    CHAR(32)     NULL,
+        created_at  TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        expires_at  TIMESTAMP    NOT NULL
+    )"""],
+    indexes=[Index("oauth_handoffs", "idx_oauth_handoffs_expires", ["expires_at"])],
+)
 ```
 
-`PG_SCHEMA` (PostgreSQL 16):
-```sql
-CREATE TABLE IF NOT EXISTS oauth_handoffs (
-    state       VARCHAR(120) NOT NULL PRIMARY KEY,
-    challenge   CHAR(43)     NOT NULL,
-    provider    VARCHAR(16)  NOT NULL,
-    user_id     VARCHAR(32)  NULL,
-    error       VARCHAR(300) NULL,
-    claim_id    CHAR(32)     NULL,
-    created_at  TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    expires_at  TIMESTAMP    NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_handoff_expires ON oauth_handoffs (expires_at);
-```
+**Indexes and safety**
+- The index goes through the existing `Index(...)` helper, not inline DDL:
+  - PostgreSQL: `CREATE INDEX IF NOT EXISTS`;
+  - MySQL, which has no `IF NOT EXISTS` for indexes: it looks the index up in
+    `information_schema.statistics` first.
+- `CREATE TABLE IF NOT EXISTS` plus that helper make the migration safe to run against a database where
+  the table already exists, for example after a crash between creating the table and recording
+  version 6.
+- The migration runs at startup under the existing migration lock, so serverless instances starting
+  together don't race.
+
+**Elsewhere**
+- `tests/test_db.py`'s `EXPECTED_INDEXES` gains `"oauth_handoffs": {"idx_oauth_handoffs_expires"}`.
+- `backend/maintenance.py` gains a housekeeping line next to `oauth_states`:
+  `DELETE FROM oauth_handoffs WHERE expires_at < NOW() - INTERVAL 1 DAY`.
+  It is a backstop to the clean-up done at each insert.
 
 **Times**
 - `TIMESTAMP` (without time zone) matches the existing PostgreSQL tables, `oauth_states` and
@@ -497,13 +553,15 @@ Desktop screenshots before and after must match.
 
 | Area | Test |
 |---|---|
-| Rollout flag | `PWA_ROLLOUT=off`: the meta says `off`, **no manifest or `apple-*` tag in the HTML**, and `/manifest.webmanifest` returns 404. `testers`: off without the cookie, on with a valid signed cookie, off with a tampered or expired one. A wrong beta code sets nothing. `?pwa-beta=off` clears the cookie. `on`: on for everyone. **Rotating `PWA_BETA_SECRET`** invalidates existing cookies. |
-| Install token | The manifest is served only with a valid tester cookie. Its `start_url` carries a `pwa-install` token and **never** `PWA_BETA_CODE`. A valid token → tester cookie set. Expired (> 24 h), tampered, or signed with an old secret → ignored, no cookie. |
+| Rollout flag | `PWA_ROLLOUT=off`: the meta says `off`, **no manifest or `apple-*` tag in the HTML**, and `/manifest.webmanifest` returns 404. `testers`: off without the cookie, on with a valid signed cookie, off with a tampered or expired one. A wrong beta code sets nothing and gets the same generic 400. `#pwa-beta=off` clears the cookie. `on`: on for everyone. **Rotating `PWA_BETA_SECRET`** invalidates existing cookies. |
+| Beta code handling | `POST /api/pwa/beta`: right code → signed cookie. Wrong code → generic 400. The 11th attempt from one IP within 10 minutes → 429. `testers` with a short code or secret → behaves as `off`, and the warning does not contain the value. `security.redact()` masks both values. A request whose **query string** carries `pwa-beta` or `pwa-install` sets nothing: the server only accepts them in the POST body. The bootstrap removes the fragment before any request and before error reporting starts (jsdom). |
+| Install token | The manifest is served only with a valid tester cookie. Its `start_url` carries a `pwa-install` token **in the fragment** and **never** `PWA_BETA_CODE`. A valid token → tester cookie set. Expired (> 24 h), tampered, or signed with an old secret → ignored, no cookie. |
 | Viewport | `react-app/index.html` keeps `width=device-width, initial-scale=1.0`. Flag off → the served HTML has no `viewport-fit=cover`. The server-side fallback, if enabled, applies **only** to requests where the PWA is on. |
 | Routes and paths | `/sw.js`: 200, JS content type, `no-cache`. Manifest content type and icon URLs return 200. The built `frontend/index.html` points to URLs that return 200 (§4). |
 | SW registration (jsdom) | Flag off → no registration, and an existing registration is removed. Flag on + desktop (`pointer: fine`, not standalone) → no registration and no classes. Flag on + mobile → registered with scope `/`. Flag on + standalone → `is-pwa`. |
 | SW routing (unit) | `/api/*`, `/sw.js`, the manifest, and cross-origin requests are never answered by the worker. Navigation failure → `offline.html`. Navigations are never written to the cache. `/static/assets` is cache-first. |
 | Hand-off (backend, **MySQL 8 and Postgres 16 in CI**) | Success. Wrong verifier → 400 and the state is burned (a retry with the right verifier also fails). Reuse → 400. Expired (past `expires_at`) → 400. Unknown state → 400. Duplicate start with the same state → rejected. **Concurrency:** 10 simultaneous redeems of one state → exactly one 200 and nine 400s. |
+| Migration 6 (backend, **MySQL 8 and Postgres 16 in CI**) | **Fresh database:** `migrate()` from nothing applies 1 to 6; `oauth_handoffs` and `idx_oauth_handoffs_expires` exist; `status()` reports 6 as current and latest. **Existing database at version 5:** simulated by dropping `oauth_handoffs` and deleting version 6 from `schema_migrations`; `migrate()` then returns exactly `[6]`, and the table and index exist. **Re-run:** after inserting a hand-off row, `migrate()` returns `[]` and the row is still there. Calling Migration 6's `apply()` again on the existing table (a crash before version 6 was recorded) raises nothing and keeps the row. `EXPECTED_INDEXES` includes the new index. `maintenance` deletes hand-off rows that expired more than a day ago and keeps live ones. |
 | Session creation (backend, both databases) | **The hand-off callback creates no session:** the `sessions` row count is unchanged after a successful callback, and the response has no session `Set-Cookie`. **`/redeem` is the only creator:** exactly one new `sessions` row, for the right user, carrying the redeem request's user agent. The refactor is behaviour-neutral: the existing web OAuth and device-flow tests pass unchanged, and `oauth_upsert_user()` still returns a session. |
 | Callback without the state cookie (backend) | A provider error or cancel, **and** a success, arriving with a missing or mismatched state cookie → the hand-off row is unchanged, no `oauth_states` entry is written, and no user is created or updated. With a valid cookie: error → `error` set and "error" status; success → `user_id` set and "completed" written **after** the row update. |
 | Verifier persistence (jsdom) | A pending entry survives a reload, and the app resumes and redeems. Expired entry → deleted, with the "interrompue" message. Entry deleted after success, after error, and on logout. **Lost verifier** (entry removed during sign-in) → no session, a clean error, and the server row expires. The verifier never appears in a URL or a `console` call. |
