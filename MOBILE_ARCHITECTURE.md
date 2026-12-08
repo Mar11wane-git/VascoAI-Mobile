@@ -1,8 +1,20 @@
 # VascoAI Mobile — Architecture (design)
 
-Status: **revision 3, waiting for approval. No application code is written before approval.**
+Status: **revision 3.1, waiting for approval. No application code is written before approval.**
 Date: 2026-12-08
 Companion docs: [MOBILE_FEATURE_MAPPING.md](MOBILE_FEATURE_MAPPING.md) · [MOBILE_IMPLEMENTATION_ROADMAP.md](MOBILE_IMPLEMENTATION_ROADMAP.md)
+
+**Changes since revision 3** (reviewer's points):
+- `viewport-fit=cover` never reaches non-testers. The fallback is server-side and behind the flag (§5.2).
+- The beta code is no longer in the manifest. The manifest carries a signed, short-lived install token,
+  and the tester cookie is signed and can be revoked (§5.1).
+- The OAuth code is refactored so the hand-off callback creates **no session**. `/redeem` is the only
+  place a hand-off session is created, for Google and GitHub alike (§6.3).
+- Exact DDL is given for MySQL and for PostgreSQL. All times are computed in SQL (§6.3).
+- The callback checks the state cookie before writing **any** result, cancel and provider errors
+  included, to a hand-off row (§6.3).
+- New tests: the callback creates no session, `/redeem` is the only creator, cookie-less error
+  callbacks, the install token, and the viewport (§10).
 
 **Changes since revision 2** (reviewer's points):
 - atomic single-use redemption in its own table (§6.3);
@@ -108,22 +120,51 @@ Two checks guard these paths:
 
 ### 5.1 Server-side flag
 
-Environment variable `PWA_ROLLOUT` = `off` (default) | `testers` | `on`, plus `PWA_BETA_CODE`, a
-random secret.
+**Environment variables**
+
+| Variable | Value | Role |
+|---|---|---|
+| `PWA_ROLLOUT` | `off` (default) \| `testers` \| `on` | Who gets the PWA |
+| `PWA_BETA_CODE` | random string | The **invite code** given to testers |
+| `PWA_BETA_SECRET` | 32 random bytes | HMAC key that signs the tester cookie and the install tokens |
+
+**What the beta protects, and what it does not.** The beta only switches on the PWA files and
+interface. Sign-in, data, and every API keep their normal checks. So the invite code, the cookie, and
+the tokens are **shareable invitations, not credentials**. The design keeps them short-lived and
+revocable, but nobody gains access to anything by sharing them.
 
 The PWA is **enabled for a request** when:
 - `PWA_ROLLOUT=on`, or
-- `PWA_ROLLOUT=testers` and the request carries the cookie `vasco_pwa_beta=1`.
+- `PWA_ROLLOUT=testers` and the request carries a **valid signed** `vasco_pwa_beta` cookie.
+
+**Tester cookie**
+- Value: `v1.<expiry>.<HMAC(PWA_BETA_SECRET, "beta|v1|" + expiry)>`.
+- Flags: HttpOnly, Secure, `SameSite=Lax`, 90 days.
+- Checked with `hmac.compare_digest` and against the expiry.
+- **Rotating `PWA_BETA_SECRET` revokes every tester cookie and every install token at once.**
 
 **How testers opt in**
-- Opening `/?pwa-beta=<PWA_BETA_CODE>` sets `vasco_pwa_beta=1` (HttpOnly, Secure, `SameSite=Lax`,
-  90 days). `/?pwa-beta=off` clears it.
-- The code is compared in constant time. A wrong code does nothing. The page strips the parameter from
-  the address bar at once with `history.replaceState`.
-- **iOS cookie gap:** an app added to the iOS home screen may not share Safari's cookies. So, for
-  testers only, the manifest's `start_url` carries the code: `/?source=pwa&pwa-beta=<code>`. The first
-  launch of the installed app then sets the cookie in its own store. The manifest is only ever served
-  to testers, so the code never reaches the public.
+- Opening `/?pwa-beta=<PWA_BETA_CODE>` sets the cookie. The code is compared in constant time; a wrong
+  code does nothing.
+- `/?pwa-beta=off` clears the cookie.
+- The page strips the parameter from the address bar at once with `history.replaceState`.
+- **Rotating `PWA_BETA_CODE`** stops new opt-ins without touching existing testers.
+
+**iOS cookie gap → install token, not the invite code.** An app added to the iOS home screen may not
+share Safari's cookies, so the installed app needs its own way in.
+- `/manifest.webmanifest` is only served to a request that already has a valid tester cookie.
+- It builds `start_url` with a fresh **install token**:
+  `/?source=pwa&pwa-install=<exp>.<nonce>.<HMAC(PWA_BETA_SECRET, "install|"+exp+"|"+nonce)>`.
+- The token lives **24 hours**, which covers installing the app and opening it the first time.
+- The first launch of the installed app presents it. The server checks the signature and the expiry,
+  then sets the tester cookie **in the installed app's own store**.
+- The page strips the parameter with `history.replaceState`.
+- Later launches carry the same, now-expired token. It is simply ignored, because the cookie is
+  already there.
+- **The invite code never appears in the manifest.**
+- A tester could copy a token out of the manifest and share it. It works for at most 24 hours and only
+  opens the beta interface. The owner accepts this for a beta. Rotating `PWA_BETA_SECRET` kills it
+  earlier if needed.
 
 **What the flag controls**
 - `serve_index()` injects `<meta name="vasco-pwa" content="on|off">` into the HTML, plus the PWA head
@@ -152,10 +193,18 @@ else.
 
 4. It registers the service worker only in `is-pwa` or `is-mobile`. **Never on desktop**, even when the
    flag is on.
-5. `viewport-fit=cover` is switched on at runtime only in `is-pwa`.
-   - **To verify on the iPhone 13:** iOS must honour the runtime change.
-   - If it does not, the static meta gets it. The 3 existing `env(safe-area-inset-*)` rules then also
-     apply in mobile Safari, which must be screenshot-checked.
+5. **`viewport-fit=cover` never reaches a visitor the flag does not cover.**
+   - **First choice:** `pwa.js` adds it at runtime, only in `is-pwa`.
+     **To verify on the iPhone 13:** iOS must honour a runtime change of the viewport meta.
+   - **Fallback, if iOS ignores the runtime change:** `serve_index()` rewrites the viewport meta to
+     `width=device-width, initial-scale=1.0, viewport-fit=cover` in the HTML it sends, **only when the
+     PWA is enabled for the request**, like the other head tags (§4).
+     - **Before Phase 7**, testers then also see it in mobile Safari: the 3 existing
+       `env(safe-area-inset-*)` rules start to apply there. This is screenshot-checked on the iPhone
+       13 in Safari.
+     - **From Phase 7** (`on`), all mobile visitors get it. That is part of the release the owner
+       approves.
+   - **`react-app/index.html` keeps its viewport meta unchanged in every case.**
 6. No existing CSS rule is edited. All new rules live in `pwa.css` under these classes.
 
 ## 6. Sign-in in the installed app
@@ -196,21 +245,77 @@ share cookies with the app, so sign-in would succeed there while the app stays s
 (`auth.py`) overwrites that row with `{"status": "completed"}`, which would erase the challenge, and
 `OAuthStateStore` has no atomic consume.
 
-```
-oauth_handoffs
-  state        VARCHAR(120) PRIMARY KEY      -- 32 random bytes, base64url
-  challenge    CHAR(43)     NOT NULL         -- BASE64URL(SHA256(verifier)), no padding
-  provider     VARCHAR(16)  NOT NULL         -- 'google' | 'github'
-  user_id      VARCHAR(32)  NULL             -- set by the callback on success
-  error        VARCHAR(300) NULL             -- set by the callback on failure (redacted)
-  claim_id     CHAR(32)     NULL             -- set once, by the single winning redeem
-  created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
-  expires_at   DATETIME     NOT NULL         -- created_at + 10 minutes
+`backend/db.py` keeps two schema lists: `SCHEMA` for MySQL and `PG_SCHEMA` for PostgreSQL. The table
+is added to **both**, with the types each database uses, following `oauth_states`.
+
+`SCHEMA` (MySQL 8):
+```sql
+CREATE TABLE IF NOT EXISTS oauth_handoffs (
+    state       VARCHAR(120) NOT NULL PRIMARY KEY,   -- 32 random bytes, base64url
+    challenge   CHAR(43)     NOT NULL,               -- BASE64URL(SHA256(verifier)), no padding
+    provider    VARCHAR(16)  NOT NULL,               -- 'google' | 'github'
+    user_id     VARCHAR(32)  NULL,                   -- set by the callback on success
+    error       VARCHAR(300) NULL,                   -- set by the callback on failure (redacted)
+    claim_id    CHAR(32)     NULL,                   -- set once, by the single winning redeem
+    created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    expires_at  DATETIME     NOT NULL,
+    INDEX idx_handoff_expires (expires_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
 ```
 
-It is added to the MySQL and Postgres schemas the way `oauth_states` is. It is **not** added to
+`PG_SCHEMA` (PostgreSQL 16):
+```sql
+CREATE TABLE IF NOT EXISTS oauth_handoffs (
+    state       VARCHAR(120) NOT NULL PRIMARY KEY,
+    challenge   CHAR(43)     NOT NULL,
+    provider    VARCHAR(16)  NOT NULL,
+    user_id     VARCHAR(32)  NULL,
+    error       VARCHAR(300) NULL,
+    claim_id    CHAR(32)     NULL,
+    created_at  TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    expires_at  TIMESTAMP    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_handoff_expires ON oauth_handoffs (expires_at);
+```
+
+**Times**
+- `TIMESTAMP` (without time zone) matches the existing PostgreSQL tables, `oauth_states` and
+  `sessions`.
+- **Every time is computed in SQL, never in Python:**
+  - the insert sets `expires_at = NOW() + INTERVAL 10 MINUTE`;
+  - checks use `expires_at > NOW()`.
+- `NOW()` is evaluated in the same database for both sides, so the server's or the database's time
+  zone cannot skew the comparison.
+- The `INTERVAL n MINUTE` form is translated for PostgreSQL by the existing `db._pg_sql()`, as for
+  `oauth_states`.
+- `user_id` has **no foreign key**: the row lives 10 minutes, and deleting a user must not be blocked
+  by it.
+
+Nothing else differs between the two databases. The claim `UPDATE` below is plain SQL that both run
+the same way. It is **not** added to
 `backend/backup.py`'s `TABLES` allowlist (it is short-lived), only to the « Not backed up » comment
 there. A new `db.OAuthHandoffStore` wraps it.
+
+**Refactor needed first: identity without a session.** Today the sign-in functions in
+`backend/auth.py` cannot verify a user without logging them in:
+- `exchange_google_code_for_session()` and the GitHub exchange (`exchange_github_code_for_session()` →
+  shared GitHub profile code) call `oauth_upsert_user()`;
+- `oauth_upsert_user()` creates or updates the user and **returns `create_session(...)`** on all three
+  of its paths: existing user, new user, and the duplicate-insert race;
+- the exchange functions also write `COMPLETED_OAUTH_STATES[state] = completed` themselves.
+
+The refactor separates "who is this" from "log them in". **It changes no behaviour for the web flow or
+the device flow.**
+
+| New / changed | Does | Used by |
+|---|---|---|
+| `oauth_upsert_identity(provider, email, …)` → user row | The current body of `oauth_upsert_user()` (create or update the user, keep an uploaded avatar, handle the duplicate-insert race, log « Création du compte »), **without** `create_session` | Both wrappers below |
+| `oauth_upsert_user(...)` | Becomes `create_session(oauth_upsert_identity(...), provider)`. **Same signature and result as today** | Web popup flow, GitHub device flow (unchanged) |
+| `exchange_google_identity(code)` / `exchange_github_identity(code)` → user row | The current exchange bodies (code → provider token → profile → email checks → `oauth_upsert_identity`). They **neither create a session nor write `COMPLETED_OAUTH_STATES`** | Hand-off callback, and the two wrappers below |
+| `exchange_google_code_for_session(code, state)` / `exchange_github_code_for_session(code, state)` | Become: identity → `create_session` → write `COMPLETED_OAUTH_STATES`. **Same result as today** | Web popup flow (unchanged) |
+
+Existing tests of the web OAuth flow must pass unchanged. That is the proof that the refactor is
+behaviour-neutral.
 
 The steps:
 1. **Start.** The app opens
@@ -219,12 +324,29 @@ The steps:
    - It inserts the row with `INSERT`, not `REPLACE`, so an existing state is rejected.
    - It sets the state cookie and redirects to the provider, as today.
    - The **provider redirect URI does not change.**
-2. **Callback.** The state cookie is checked exactly as today. For a state that has a hand-off row:
-   - **no session is created and no cookie is set** in the Safari view or Custom Tab;
-   - the callback sets `user_id`, or `error`, with `UPDATE … WHERE state=S AND user_id IS NULL AND error IS NULL`;
-   - the page says « Connecté — revenez sur Vasco ».
-   The existing `oauth_states` "completed" or "error" entry is still written, so status polling keeps
-   working.
+2. **Callback.** `_oauth_callback()` gets one branch at its very top: *does `S` have a hand-off row?*
+   If not, everything below is skipped and the web flow runs exactly as today.
+
+   If `S` has a hand-off row, the order is strict:
+   1. **Check the state cookie first, for every outcome.** That includes success, a user cancel, and
+      a provider error.
+      - Today's code records `error` results **before** checking the cookie (`_oauth_failed` runs
+        first).
+      - The hand-off branch does not. If the state cookie is missing or does not match `S`, the
+        callback **writes nothing**: no hand-off row update, no `oauth_states` entry. It only shows the
+        error page.
+      - So a stranger who knows `S` cannot end or poison someone else's sign-in.
+   2. **On a provider error or cancel** (with a valid cookie): set `error` with
+      `UPDATE oauth_handoffs SET error=%s WHERE state=%s AND user_id IS NULL AND error IS NULL`.
+      Then write the `oauth_states` "error" entry, so the app's polling sees it.
+   3. **On success:** call `exchange_<provider>_identity(code)`. This creates or updates the user and
+      **creates no session**. Then set the user with
+      `UPDATE oauth_handoffs SET user_id=%s WHERE state=%s AND user_id IS NULL AND error IS NULL AND expires_at > NOW()`.
+      - Only if that update touched 1 row, write the `oauth_states` "completed" entry. The app's
+        polling therefore never sees "completed" before the row is ready.
+      - If it touched 0 rows (expired, or already set), treat it as an error.
+   4. The response **sets no session cookie** in the Safari view or Custom Tab. The page says
+      « Connecté — revenez sur Vasco ». Only the state cookie is cleared.
 3. **Redeem: `POST /api/auth/oauth/redeem {state, verifier}`.** The same-origin check is the existing
    middleware; the rate limit works like the other auth routes.
    1. **Claim atomically**, the same statement on MySQL 8 and Postgres 16, neither of which needs
@@ -241,8 +363,13 @@ The steps:
    3. Check `BASE64URL(SHA256(verifier)) == challenge` with `secrets.compare_digest`. **A wrong verifier
       burns the state:** it was claimed and deleted in steps 1 and 2. That gives one attempt per state
       and no brute force.
-   4. Only now **create the session** for `user_id` and set the cookie in the app, through the existing
-      `_browser_session`.
+   4. Only now **create the session**:
+      - load the user by `user_id`;
+      - call `create_session(user, provider, **client_info(request))`, so the session list shows the
+        installed app's own device;
+      - set the cookie in the app through the existing `_browser_session`.
+
+      **This is the only place a hand-off session is ever created.**
    5. Errors return 400 with a French message and never say which check failed: unknown, expired,
       reused, wrong verifier, or a provider error.
 4. **Clean-up.** Every insert deletes rows with `expires_at < NOW()`, as `oauth_states` does.
@@ -370,11 +497,15 @@ Desktop screenshots before and after must match.
 
 | Area | Test |
 |---|---|
-| Rollout flag | `PWA_ROLLOUT=off`: the meta says `off`, **no manifest or `apple-*` tag in the HTML**, and `/manifest.webmanifest` returns 404. `testers`: off without the cookie, on with it. A wrong beta code sets nothing. `?pwa-beta=off` clears the cookie. `on`: on for everyone. |
+| Rollout flag | `PWA_ROLLOUT=off`: the meta says `off`, **no manifest or `apple-*` tag in the HTML**, and `/manifest.webmanifest` returns 404. `testers`: off without the cookie, on with a valid signed cookie, off with a tampered or expired one. A wrong beta code sets nothing. `?pwa-beta=off` clears the cookie. `on`: on for everyone. **Rotating `PWA_BETA_SECRET`** invalidates existing cookies. |
+| Install token | The manifest is served only with a valid tester cookie. Its `start_url` carries a `pwa-install` token and **never** `PWA_BETA_CODE`. A valid token → tester cookie set. Expired (> 24 h), tampered, or signed with an old secret → ignored, no cookie. |
+| Viewport | `react-app/index.html` keeps `width=device-width, initial-scale=1.0`. Flag off → the served HTML has no `viewport-fit=cover`. The server-side fallback, if enabled, applies **only** to requests where the PWA is on. |
 | Routes and paths | `/sw.js`: 200, JS content type, `no-cache`. Manifest content type and icon URLs return 200. The built `frontend/index.html` points to URLs that return 200 (§4). |
 | SW registration (jsdom) | Flag off → no registration, and an existing registration is removed. Flag on + desktop (`pointer: fine`, not standalone) → no registration and no classes. Flag on + mobile → registered with scope `/`. Flag on + standalone → `is-pwa`. |
 | SW routing (unit) | `/api/*`, `/sw.js`, the manifest, and cross-origin requests are never answered by the worker. Navigation failure → `offline.html`. Navigations are never written to the cache. `/static/assets` is cache-first. |
-| Hand-off (backend, **MySQL 8 and Postgres 16 in CI**) | Success. Wrong verifier → 400 and the state is burned (a retry with the right verifier also fails). Reuse → 400. Expired (past `expires_at`) → 400. Unknown state → 400. Callback with `client=pwa` sets no session cookie. Duplicate start with the same state → rejected. **Concurrency:** 10 simultaneous redeems of one state → exactly one 200 and nine 400s. |
+| Hand-off (backend, **MySQL 8 and Postgres 16 in CI**) | Success. Wrong verifier → 400 and the state is burned (a retry with the right verifier also fails). Reuse → 400. Expired (past `expires_at`) → 400. Unknown state → 400. Duplicate start with the same state → rejected. **Concurrency:** 10 simultaneous redeems of one state → exactly one 200 and nine 400s. |
+| Session creation (backend, both databases) | **The hand-off callback creates no session:** the `sessions` row count is unchanged after a successful callback, and the response has no session `Set-Cookie`. **`/redeem` is the only creator:** exactly one new `sessions` row, for the right user, carrying the redeem request's user agent. The refactor is behaviour-neutral: the existing web OAuth and device-flow tests pass unchanged, and `oauth_upsert_user()` still returns a session. |
+| Callback without the state cookie (backend) | A provider error or cancel, **and** a success, arriving with a missing or mismatched state cookie → the hand-off row is unchanged, no `oauth_states` entry is written, and no user is created or updated. With a valid cookie: error → `error` set and "error" status; success → `user_id` set and "completed" written **after** the row update. |
 | Verifier persistence (jsdom) | A pending entry survives a reload, and the app resumes and redeems. Expired entry → deleted, with the "interrompue" message. Entry deleted after success, after error, and on logout. **Lost verifier** (entry removed during sign-in) → no session, a clean error, and the server row expires. The verifier never appears in a URL or a `console` call. |
 | Sharing (jsdom) | `canShare` true → share. `AbortError` → no fallback. `canShare` false → download. Installed iOS without share → new view (+ clipboard for `.md`). |
 
