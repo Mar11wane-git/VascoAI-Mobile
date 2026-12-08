@@ -1,78 +1,72 @@
 # VascoAI Mobile — Feature mapping
 
-How each web feature reaches the app, under the architecture in
-[MOBILE_ARCHITECTURE.md](MOBILE_ARCHITECTURE.md): Capacitor loads the production site, and a guarded
-native layer lives in the web code.
+How each web feature behaves in the **installed PWA**, under
+[MOBILE_ARCHITECTURE.md](MOBILE_ARCHITECTURE.md). Every row is tested on the iPhone 13 and on Android,
+both installed and in the normal mobile browser. Nothing is assumed to work until it has run on a
+device.
 
 **Legend**
-- **As is:** works in the WebView with no change. It is still tested on devices.
-- **Bridge:** the web code calls `native.js` when it runs in the app.
-- **Backend:** needs the additive backend change described in the architecture.
+- **As is:** no code change expected. Device test only.
+- **PWA:** handled by `pwa.js` or `pwa.css` in installed mode.
+- **Backend:** needs the additive backend change.
+- **Risk:** where a failure on iOS is plausible.
 
 ## Account and session
 
-| Feature | Web implementation | App | Work |
+| Feature | Web implementation | Installed app | Work / what to check |
 |---|---|---|---|
-| Register / login (email) | `AuthPage.jsx` → `/api/auth/register`, `/login`, HttpOnly cookie | As is | Verify the cookie survives an app kill and a reboot (Android cookie flush) |
-| Session restore | `App.jsx` → `/api/auth/me` on start | As is | Also run it on app resume |
+| Register / login (email) | `AuthPage.jsx` → `/api/auth/register`, `/login`, HttpOnly cookie | As is | The session survives closing the app and rebooting the phone |
+| Session restore | `/api/auth/me` on start | As is | — |
 | Logout | `/api/auth/logout` | As is | — |
-| Google sign-in | popup + `postMessage` + `/api/auth/oauth/status` | **Backend + Bridge** | System browser → `vascoai://oauth` → `/api/auth/oauth/redeem` |
-| GitHub sign-in (device flow) | `/api/auth/github/device/start` + `/poll` | Bridge | Open `verification_uri` with `openExternal`; copy the code with the clipboard |
-| GitHub sign-in (redirect mode) | `/api/auth/github/login` popup | **Backend + Bridge** | Same hand-off as Google |
-| Sign in with Apple | — (does not exist) | **Open question** | See the roadmap's open questions |
-| Profile, avatar upload | `ProfilePage.jsx`, `/api/profile*` | As is | The avatar file input opens the native picker (camera or gallery); check on both platforms |
-| Active sessions, revoke | `/api/profile/sessions` | As is | — |
-| Delete account | `/api/profile/delete` | As is | Required by Apple; also linked from the store listing |
-| Usage | `/api/profile/usage` | As is | — |
-| Admin stats and errors | `/api/admin/*` | As is | — |
+| Google sign-in | popup + `postMessage` + `/api/auth/oauth/status` | **Risk** → maybe **PWA + Backend** | Test as is first. If the app stays signed out, build the hand-off (architecture §6) |
+| GitHub sign-in (device flow) | `/device/start` + `/device/poll` | As is | The verification page opens, the code copies, and the app signs in |
+| GitHub sign-in (redirect mode) | `/api/auth/github/login` popup | Same as Google | Same as Google |
+| Profile, avatar upload | `ProfilePage.jsx`, `/api/profile*` | As is | The picker offers camera, photos, and files |
+| Active sessions, revoke, delete account, usage | `/api/profile/*` | As is | — |
 
 ## Chat and agent
 
-| Feature | Web implementation | App | Work |
+| Feature | Web implementation | Installed app | Work / what to check |
 |---|---|---|---|
-| Streaming answers | `streamAgent` (SSE over `fetch`) → `/api/agent/stream` | As is | Check the composer stays above the keyboard while streaming |
-| Stop / cancel | `AbortController` + `/api/agent/runs/{id}/cancel` | As is | Haptic feedback on stop |
-| Regenerate / retry / retry with free model | `AgentMessage.jsx` | As is | — |
-| Markdown, code highlighting | `marked` + DOMPurify + highlight.js | As is | — |
-| Copy message or code | `navigator.clipboard` | As is | Verify on iOS. If it fails, the fallback is the Clipboard plugin |
-| Tool activity, sources | `AgentMessage.jsx` | As is | Source links → `openExternal` (one delegated listener) |
-| Conversation history, rename, delete, sync | `convSync.js`, `/api/conversations` | As is | — |
-| Export conversation (.md) | `<a download>` blob (`App.jsx` `handleExportChat`) | **Bridge** | `deliverFile` → share sheet |
-| Provider / model choice, API keys | `/api/models`, `/api/settings/keys` | As is | "Obtenir une clé ↗" → `openExternal` |
-| System prompt, settings | `localStorage` + `/api/profile` | As is | — |
-| Paste an image into the composer | `clipboardData` | As is | — |
+| Streaming answers (SSE) | `streamAgent` → `/api/agent/stream` | As is | The worker never touches it. The stream holds during long tool calls |
+| Stop / cancel, regenerate, retry | `AgentMessage.jsx`, `/api/agent/runs/{id}/cancel` | As is | Vibration on stop (Android) |
+| Markdown, code, copy | `marked`, DOMPurify, highlight.js, `navigator.clipboard` | As is | Copy works on iOS when installed |
+| Tool activity, sources | `AgentMessage.jsx` | As is | Source links open in the in-app browser sheet and the app comes back cleanly |
+| History, rename, delete, sync | `convSync.js`, `/api/conversations` | As is | iOS installed mode has its own `localStorage`. Sync from the server fills it after sign-in |
+| Export conversation (.md) | `<a download>` blob | **PWA** | Share sheet with the `.md` file, falling back to the current download |
+| Provider / model, API keys, system prompt | `/api/models`, `/api/settings/keys` | As is | — |
+| Paste an image | `clipboardData` | As is | — |
+| Composer and keyboard | CSS | **PWA** | Composer stays above the keyboard. Nothing is hidden behind the home bar |
 
 ## Files and media
 
-| Feature | Web implementation | App | Work |
+| Feature | Web implementation | Installed app | Work / what to check |
 |---|---|---|---|
-| File and image upload | `<input type=file>` → `/api/upload` (`uploads.js`) | As is | Check the Android chooser offers camera, gallery and files, and that the iOS sheet does too; respect `/api/upload/config` limits |
-| Image generation and display | `/api/image` signed URLs | As is | — |
-| Image lightbox, save image | lightbox in `App.jsx` | **Bridge** | Add "Partager / Enregistrer" in the app through `deliverFile` |
-| Video reels, playback | `ReelPlayer.jsx` (canvas + audio) | As is | Check audio plays after a tap on iOS |
-| Reel MP4 export | WebCodecs + `mp4-muxer`, MediaRecorder fallback, `deliverFile` | **Bridge** | Route `deliverFile` to the native share sheet. On iOS, check which path runs (WebCodecs or the fallback) |
+| File and image upload | `<input type=file>` → `/api/upload` | As is | Camera, photos, and files on both platforms. `/api/upload/config` limits respected |
+| Image generation and display | `/api/image` signed URLs | As is | Not cached by the worker |
+| Image lightbox: share / save | lightbox in `App.jsx` | **PWA** | Add « Partager / Enregistrer » via `navigator.share({files})` |
+| Reels playback | `ReelPlayer.jsx` | As is · **Risk** (iOS audio) | Sound plays after the first tap |
+| Reel MP4 export | WebCodecs + `mp4-muxer`, MediaRecorder fallback, `deliverFile` → share on touch | As is · **Risk** (iOS) | Record which path iOS takes. The file reaches Photos or Files through the share sheet |
 | Reel cloud save | `/api/videos*` | As is | — |
 
 ## Voice
 
-| Feature | Web implementation | App | Work |
+| Feature | Web implementation | Installed app | Work / what to check |
 |---|---|---|---|
-| Voice Live (Gemini Live, direct token) | `VoiceModeOverlay.jsx`, worklets, `voice-live-worker.js` | As is | Declare the microphone permission in Android and iOS. Check the mic prompt, the latency, barge-in, and the earpiece versus speaker route |
-| Voice fallback pipeline (STT → reply → TTS) | `/api/voice/transcribe`, `/reply`, `/api/tts` | As is | — |
-| TTS on a message, auto-TTS | `/api/tts` → `<audio>` | As is | Check playback works without a fresh tap on iOS (`allowsInlineMediaPlayback`) |
-| Stop voice when leaving the app | — | **Bridge** | On `appStateChange` to the background: close the mic and the session |
+| Voice Live (Gemini Live direct token) | `VoiceModeOverlay.jsx`, worklets, worker | As is · **Risk** (iOS mic in installed mode) | The mic prompt appears, latency and barge-in work, the speaker route is right. Check whether iOS asks for the mic again on each launch |
+| Voice fallback pipeline | `/api/voice/transcribe`, `/reply`, `/api/tts` | As is | — |
+| TTS on a message, auto-TTS | `/api/tts` → `<audio>` | As is · **Risk** (iOS autoplay) | Plays without a fresh tap where the web does |
+| Leaving the app during voice | — | **PWA** | On `visibilitychange` to hidden: close the mic and the session |
 
-## App-only additions
+## App-only
 
 | Addition | How |
 |---|---|
-| Icon, splash, app name "Vasco AI" | Generated from the Vasco logo (`VascoLogo.jsx` / `favicon.svg`) on the dark `#06060b` background |
-| Safe areas, notch, home bar | `viewport-fit=cover` set at runtime, plus CSS under `html.is-native` |
-| Status bar follows the dark or light theme | StatusBar plugin, from the theme effect in `App.jsx` |
-| Keyboard never hides the composer | Keyboard plugin resize mode, plus CSS |
-| Android back button | `native.js` handler (see architecture §6) |
-| Haptics | Send, stop, voice open and close |
-| External links in the system browser | Delegated listener → Browser plugin |
-| Offline screen | Bundled `www/` page with "Réessayer" |
-| Biometric app lock (optional, off by default) | Biometric plugin + a setting stored on the device |
-| Push notifications | **Not in the first release** (architecture §2) |
+| Install on Android | Manifest + worker + `beforeinstallprompt` → « Installer l'application » (settings + one-time hint, `is-mobile` only) |
+| Install on iPhone | One-time hint with the Partager → « Sur l'écran d'accueil » steps (`is-mobile` on iOS Safari only) |
+| Icon, name, splash, theme colour | Manifest, `apple-touch-icon`, iOS startup images, `#06060b` |
+| Safe areas and status bar | `viewport-fit=cover` at runtime + `pwa.css` |
+| Android back button | History entries for overlays (architecture §8) |
+| Offline screen | `offline.html` served by the worker when a navigation fails |
+| Updates | New deploy → new worker → takes over at the next launch. Never a stale page |
+| Push notifications | **Later** (architecture §9) |
