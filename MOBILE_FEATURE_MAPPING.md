@@ -1,7 +1,7 @@
 # VascoAI Mobile — Feature mapping
 
 How each web feature behaves in the **installed PWA**, under
-[MOBILE_ARCHITECTURE.md](MOBILE_ARCHITECTURE.md) (revision 3.2).
+[MOBILE_ARCHITECTURE.md](MOBILE_ARCHITECTURE.md) (revision 3.3).
 
 - Every row is tested on the **iPhone 13** and on **Android**, installed and in the normal mobile
   browser.
@@ -79,3 +79,11 @@ How each web feature behaves in the **installed PWA**, under
 | Android back button | History entries for overlays (architecture §8) |
 | Updates | New deploy → new worker → takes over at the next launch. Never a stale page |
 | Push notifications | **Later** (architecture §9) |
+
+## Desktop must stay unchanged (with the flag on, as a tester)
+
+| Device | Expected | How it is checked |
+|---|---|---|
+| Windows PC with a mouse | No `is-*` class, no service worker, no install hint. Same screenshots as before | Owner's PC, Chrome and Edge |
+| **Touch-screen desktop**: Windows touch laptop, Surface, all-in-one | Same as above, **even when touching the screen** | A real touch-screen PC if one is available. Otherwise Chrome DevTools on the owner's PC: Sensors → Touch « Force enabled », with the **desktop** user agent kept (no device preset). DevTools → Application must show no service worker and no `is-*` class on `<html>` |
+| Desktop browser with the site installed (Chrome/Edge « Installer ») | Opens in its own window as the normal website: no `is-pwa`, no service worker | Owner's PC, after Phase 7 only. During testing, the manifest is only served to testers |

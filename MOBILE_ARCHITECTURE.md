@@ -1,8 +1,15 @@
 # VascoAI Mobile — Architecture (design)
 
-Status: **revision 3.2, waiting for approval. No application code is written before approval.**
+Status: **revision 3.3, waiting for approval. No application code is written before approval.**
 Date: 2026-12-08
 Companion docs: [MOBILE_FEATURE_MAPPING.md](MOBILE_FEATURE_MAPPING.md) · [MOBILE_IMPLEMENTATION_ROADMAP.md](MOBILE_IMPLEMENTATION_ROADMAP.md)
+
+**Changes since revision 3.2** (reviewer's points):
+- Phone detection now relies on the **platform** (iOS, iPadOS, Android), not on `(pointer: coarse)`. A
+  touch-screen desktop (Windows touch laptop, Surface, all-in-one, Chromebook) and an installed desktop
+  window stay plain desktop: no class, no worker (§5.2).
+- A table-driven detection test covers those desktops next to the phones and tablets (§10). The device
+  matrix gains a touch-screen desktop check (feature mapping).
 
 **Changes since revision 3.1** (reviewer's points):
 - `oauth_handoffs` is created by **Migration 6** in `backend/migrations.py`, not by editing
@@ -213,16 +220,37 @@ else.
    hints.
 2. It also cleans up: if a Vasco service worker is still registered, for example a tester who left the
    beta, it unregisters it. This doubles as a kill switch (roadmap).
-3. If it is `on`, it sets classes on `<html>`:
+3. If it is `on`, it decides **what kind of device this is**, from the **platform** and not from the
+   input type. A touch screen does not make a phone: Windows touch laptops, Surface devices,
+   touch-screen all-in-ones, and Chromebooks all report `(pointer: coarse)` or `maxTouchPoints > 0`.
+   So `pointer`, `hover`, and `maxTouchPoints` are **never enough on their own**.
+
+   `isPhoneOrTablet()` is true only when one of these holds:
+   - **iOS:** the user agent contains `iPhone`, `iPad`, or `iPod`.
+   - **iPadOS in "desktop" mode:** iPadOS 13+ reports itself as a Mac. Only here is a touch signal
+     accepted: `navigator.platform === 'MacIntel'` **and** `navigator.maxTouchPoints > 1`. No real Mac
+     has a touch screen, so this cannot catch a desktop.
+   - **Android:** `navigator.userAgentData?.mobile === true`, or the user agent contains `Android`.
+     That covers Android phones and tablets.
+
+   Everything else is **desktop**, whatever its pointer or touch points: Windows, macOS, Linux,
+   ChromeOS (`CrOS`), touch screen or not.
+
+   It then sets classes on `<html>`:
 
    | Class | When | Used for |
    |---|---|---|
-   | `is-pwa` | Installed: `matchMedia('(display-mode: standalone)')` or `navigator.standalone` | Safe areas, status bar, back button, offline banner, sign-in hand-off |
-   | `is-mobile` | Touch device in a normal browser: `(pointer: coarse)` and not `is-pwa` | The install hint and the install entry only |
-   | `is-ios` / `is-android` | Platform | Small platform tweaks |
+   | `is-pwa` | `isPhoneOrTablet()` **and** installed: `matchMedia('(display-mode: standalone)')` or `navigator.standalone` | Safe areas, status bar, back button, offline banner, sign-in hand-off |
+   | `is-mobile` | `isPhoneOrTablet()` **and** a normal browser tab, not installed | The install hint and the install entry only |
+   | `is-ios` / `is-android` | With `is-pwa` or `is-mobile`, from the same platform checks | Small platform tweaks |
 
-4. It registers the service worker only in `is-pwa` or `is-mobile`. **Never on desktop**, even when the
-   flag is on.
+   - **A desktop gets no class, even when installed.** Once the flag is `on` (Phase 7), Chrome or Edge on
+     desktop may offer to install the site from its own address bar. An installed desktop window runs in
+     standalone mode but is still desktop: no `is-pwa`, no worker, no mobile CSS. It is the normal
+     website in its own window.
+
+4. It registers the service worker only when `is-pwa` or `is-mobile` is set, so **never on desktop**,
+   touch screen or not, even when the flag is on.
 5. **`viewport-fit=cover` never reaches a visitor the flag does not cover.**
    - **First choice:** `pwa.js` adds it at runtime, only in `is-pwa`.
      **To verify on the iPhone 13:** iOS must honour a runtime change of the viewport meta.
@@ -558,7 +586,8 @@ Desktop screenshots before and after must match.
 | Install token | The manifest is served only with a valid tester cookie. Its `start_url` carries a `pwa-install` token **in the fragment** and **never** `PWA_BETA_CODE`. A valid token → tester cookie set. Expired (> 24 h), tampered, or signed with an old secret → ignored, no cookie. |
 | Viewport | `react-app/index.html` keeps `width=device-width, initial-scale=1.0`. Flag off → the served HTML has no `viewport-fit=cover`. The server-side fallback, if enabled, applies **only** to requests where the PWA is on. |
 | Routes and paths | `/sw.js`: 200, JS content type, `no-cache`. Manifest content type and icon URLs return 200. The built `frontend/index.html` points to URLs that return 200 (§4). |
-| SW registration (jsdom) | Flag off → no registration, and an existing registration is removed. Flag on + desktop (`pointer: fine`, not standalone) → no registration and no classes. Flag on + mobile → registered with scope `/`. Flag on + standalone → `is-pwa`. |
+| SW registration (jsdom) | Flag off → no registration, and an existing registration is removed. Flag on + mobile → registered with scope `/`. Flag on + installed phone → `is-pwa`. |
+| Device detection (jsdom, table-driven: user agent, `userAgentData`, `platform`, `maxTouchPoints`, `pointer` / `hover` / `display-mode` mocked) | **Desktop, no class, no worker:**<br>• Windows desktop with a mouse (`pointer: fine`)<br>• **Windows touch laptop or Surface** (`pointer: coarse`, `hover: none`, `maxTouchPoints: 10`)<br>• **touch-screen all-in-one**<br>• **ChromeOS touch Chromebook** (`CrOS`, `userAgentData.mobile: false`)<br>• Linux with a touch screen<br>• macOS (`MacIntel`, `maxTouchPoints: 0`)<br>• **desktop installed app** (Windows, `display-mode: standalone`)<br>**Phone or tablet:**<br>• iPhone Safari → `is-mobile is-ios`, worker registered<br>• iPhone installed → `is-pwa is-ios`<br>• iPad with an iPad UA → `is-mobile is-ios`<br>• **iPadOS desktop mode** (`MacIntel`, `maxTouchPoints: 5`) → `is-mobile is-ios`<br>• Android Chrome (`userAgentData.mobile: true`) → `is-mobile is-android`<br>• Android tablet (`Android` UA, `userAgentData.mobile: false`) → `is-mobile is-android`<br>• Android installed → `is-pwa is-android` |
 | SW routing (unit) | `/api/*`, `/sw.js`, the manifest, and cross-origin requests are never answered by the worker. Navigation failure → `offline.html`. Navigations are never written to the cache. `/static/assets` is cache-first. |
 | Hand-off (backend, **MySQL 8 and Postgres 16 in CI**) | Success. Wrong verifier → 400 and the state is burned (a retry with the right verifier also fails). Reuse → 400. Expired (past `expires_at`) → 400. Unknown state → 400. Duplicate start with the same state → rejected. **Concurrency:** 10 simultaneous redeems of one state → exactly one 200 and nine 400s. |
 | Migration 6 (backend, **MySQL 8 and Postgres 16 in CI**) | **Fresh database:** `migrate()` from nothing applies 1 to 6; `oauth_handoffs` and `idx_oauth_handoffs_expires` exist; `status()` reports 6 as current and latest. **Existing database at version 5:** simulated by dropping `oauth_handoffs` and deleting version 6 from `schema_migrations`; `migrate()` then returns exactly `[6]`, and the table and index exist. **Re-run:** after inserting a hand-off row, `migrate()` returns `[]` and the row is still there. Calling Migration 6's `apply()` again on the existing table (a crash before version 6 was recorded) raises nothing and keeps the row. `EXPECTED_INDEXES` includes the new index. `maintenance` deletes hand-off rows that expired more than a day ago and keeps live ones. |
