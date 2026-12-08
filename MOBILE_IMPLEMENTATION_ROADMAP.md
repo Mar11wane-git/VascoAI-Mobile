@@ -16,7 +16,7 @@ Follows [MOBILE_ARCHITECTURE.md](MOBILE_ARCHITECTURE.md) (revision 3.1). The row
   date.
 - **Nothing is "done"** until it has run on the iPhone 13 and on Android.
 - **No phase starts without the owner's go.** That includes Phase 2, which waits for the approval of
-  revision 3.
+  revision 3.1.
 
 ## Phases
 
